@@ -8,7 +8,8 @@
 |------|------|
 | Python | 3.10+（需要 `bool \| None` 語法支援） |
 | Appium Python Client | < 4.0.0（需要 `TouchAction`） |
-| Claude Code CLI | 已安裝且登入（`claude --version` 可執行） |
+| Codex CLI（預設 backend） | 已安裝且登入（`codex --version` 可執行） |
+| Claude Code CLI（替代 backend） | 已安裝且登入（`claude --version` 可執行） |
 | Appium Server | 執行中（預設 `http://localhost:4723`） |
 | iOS Device | 已連線、已信任、App 已安裝 |
 | Xcode | 已安裝，WDA DerivedData 可用 |
@@ -96,6 +97,55 @@ print(f'Retry: {s[\"pass_after_retry\"]}')
 print(f'Defer: {s[\"deferred\"]}')
 "
 ```
+
+---
+
+## AI Backend 切換（codex / claude）
+
+Phase 2 的 analyze + patch 由 coding agent CLI 執行，支援兩種 backend：
+
+| Backend | Model | 預設 |
+|---------|-------|------|
+| `codex` | GPT-5.6 Luna，reasoning effort `high` | ✅ |
+| `claude` | Claude Code CLI 目前設定的 model | |
+
+### 從 pytest 切換（AT run 自動觸發 Phase 2 時）
+
+```bash
+# 預設走 codex，不用加任何參數
+pytest -m online
+
+# 改用 claude
+pytest -m online --heal-backend claude
+
+# 換 model（沿用選定的 backend）
+pytest -m online --heal-backend codex --heal-model gpt-5.6-luna
+```
+
+### 直接跑 orchestrator 時切換
+
+```bash
+python3 tools/orchestrator.py <run_id> --backend codex     # 預設
+python3 tools/orchestrator.py <run_id> --backend claude
+python3 tools/orchestrator.py <run_id> --backend codex --reasoning-effort medium
+```
+
+### 用環境變數設全域預設
+
+| 變數 | 用途 | 預設 |
+|------|------|------|
+| `HEALING_AI_BACKEND` | `codex` 或 `claude` | `codex` |
+| `HEALING_CODEX_MODEL` | codex model id | `gpt-5.6-luna` |
+| `HEALING_CODEX_REASONING_EFFORT` | codex reasoning effort | `high` |
+| `HEALING_CODEX_SANDBOX_ARGS` | codex 沙箱參數 | `--sandbox workspace-write`（CLI 太舊時自動退回 `--full-auto`） |
+| `HEALING_CLAUDE_MODEL` | claude model id（設為空字串則用 CLI 預設） | `claude-opus-5-5` |
+| `HEALING_CLAUDE_EFFORT` | claude effort：low / medium / high / xhigh / max（空字串則不傳） | `medium` |
+| `HEALING_TURN_TIMEOUT` | 單一 analyze/patch turn 的秒數上限 | `900` |
+
+優先順序：command line > 環境變數 > 預設值。
+
+實作在 `tools/ai_backend.py`；兩個 backend 共用同一份 agent 指令（`auto_healing_skills/analyze-and-patch/SKILL.md`）、
+同一份 decision schema，以及同一個 replay → re-analyze 迴圈，每個 case 各自一條可 resume 的 session。
 
 ---
 

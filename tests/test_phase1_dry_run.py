@@ -1,10 +1,12 @@
 """
 Phase 1 離線驗證腳本（不需要 device）
-驗證 state.json 初始化、registry bootstrap、claude CLI 連線
+驗證 state.json 初始化、registry bootstrap、AI CLI 連線
 
 用法：
     cd /Users/rdqe/Desktop/rdqe-ios-autotest-phdm
-    python3 /Users/rdqe/Desktop/iOS_auto_healing_skills/tests/test_phase1_dry_run.py
+    python3 /Users/rdqe/Desktop/iOS_auto_healing_skills/tests/test_phase1_dry_run.py [codex|claude]
+
+不給參數時檢查 $HEALING_AI_BACKEND，預設 codex。
 """
 
 import json
@@ -17,6 +19,9 @@ import shutil
 HEALING_PROJECT = '/Users/rdqe/Desktop/iOS_auto_healing_skills'
 TEST_PROJECT = '/Users/rdqe/Desktop/rdqe-ios-autotest-phdm'
 TEST_RUN_ID = f'test-dryrun-{int(time.time())}'
+
+BACKEND = (sys.argv[1] if len(sys.argv) > 1
+           else os.environ.get('HEALING_AI_BACKEND', 'codex')).lower()
 
 results = []
 
@@ -43,10 +48,10 @@ def main():
     # ─── 1. 環境檢查 ───────────────────────────────────
     print('1. 環境檢查')
 
-    check('claude CLI 存在', shutil.which('claude') is not None)
-
-    r = subprocess.run(['claude', '--version'], capture_output=True, text=True)
-    check('claude CLI 可執行', r.returncode == 0, r.stdout.strip())
+    cli = 'codex' if BACKEND == 'codex' else 'claude'
+    if check(f'{cli} CLI 存在', shutil.which(cli) is not None, f'backend={BACKEND}'):
+        r = subprocess.run([cli, '--version'], capture_output=True, text=True)
+        check(f'{cli} CLI 可執行', r.returncode == 0, r.stdout.strip())
 
     check('Healing 專案存在', os.path.exists(HEALING_PROJECT))
     check('Test 專案存在', os.path.exists(TEST_PROJECT))
@@ -122,26 +127,34 @@ def main():
     os.makedirs(registry_dir, exist_ok=True)
     check('registry 目錄存在', os.path.exists(registry_dir))
 
-    # ─── 5. Claude CLI 連線測試 ────────────────────────
-    print('\n5. Claude CLI 連線測試（這會花 10-30 秒）')
+    # ─── 5. AI CLI 連線測試 ────────────────────────────
+    print(f'\n5. {cli} CLI 連線測試（這會花 10-30 秒）')
+
+    prompt = 'Return exactly this JSON and nothing else: {"status": "ok", "test": true}'
+    if BACKEND == 'codex':
+        cmd = ['codex', 'exec', '--skip-git-repo-check', '--sandbox', 'read-only', prompt]
+    else:
+        cmd = ['claude', '-p', prompt, '--output-format', 'json']
 
     try:
-        r = subprocess.run(
-            ['claude', '-p', 'Return exactly this JSON: {"status": "ok", "test": true}',
-             '--output-format', 'json'],
-            capture_output=True, text=True, timeout=60,
-        )
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if r.returncode == 0:
-            output = json.loads(r.stdout)
-            result_text = output.get('result', str(output))
-            check('claude CLI 回應成功', True, f'returncode=0')
-            check('claude CLI JSON 輸出', isinstance(output, dict), result_text[:100])
+            raw = r.stdout.strip()
+            if BACKEND == 'claude':
+                output = json.loads(raw)
+                result_text = output.get('result', str(output))
+                ok_json = isinstance(output, dict)
+            else:
+                result_text = raw[-200:]
+                ok_json = '"status"' in raw and 'ok' in raw
+            check(f'{cli} CLI 回應成功', True, 'returncode=0')
+            check(f'{cli} CLI JSON 輸出', ok_json, result_text[:100])
         else:
-            check('claude CLI 回應成功', False, f'returncode={r.returncode}, stderr={r.stderr[:200]}')
+            check(f'{cli} CLI 回應成功', False, f'returncode={r.returncode}, stderr={r.stderr[:200]}')
     except subprocess.TimeoutExpired:
-        check('claude CLI 回應成功', False, 'timeout after 60s')
+        check(f'{cli} CLI 回應成功', False, 'timeout after 120s')
     except Exception as e:
-        check('claude CLI 回應成功', False, str(e))
+        check(f'{cli} CLI 回應成功', False, str(e))
 
     # ─── 6. Skill 讀取測試 ─────────────────────────────
     print('\n6. Skill 檔案檢查')

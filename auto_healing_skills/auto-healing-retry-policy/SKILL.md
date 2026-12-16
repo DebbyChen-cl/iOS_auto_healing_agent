@@ -28,6 +28,15 @@ Run at most one no-code-change retry when policy allows it, then preserve the re
 4. Save retry count, retry reason, retry result, status after retry, and evidence delta.
 5. Route retry failure to taxonomy/healing/manual path according to failure type.
 
+## Phase 2 Re-run Lane
+
+Retry is not only a Phase 1 lane. When Phase 2 analysis finds no test-code defect but
+identifies the failure as transient — Appium/WebDriverAgent transport error, app crash,
+or a service-side failure such as a generation that came back in a terminal `Error`
+state — the case is retry eligible: the orchestrator runs it once more with no code
+change and reports `pass_after_retry` when it passes. This replaces the old outcome of
+ending such a case as `not_healed` with an empty patch.
+
 ## Forbidden
 
 - Do not change code, locator, assertion, expected value, or test data during retry.

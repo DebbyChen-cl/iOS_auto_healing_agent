@@ -34,8 +34,13 @@ The Workflow prompt includes:
 
 1. `{evidence_path}/metadata.json` — failure location (fail step id, action name, test line)
 2. `{evidence_path}/fail_moment_hierarchy.xml` — current hierarchy with actual element attributes
-3. `{test_file}` — the test source code
-4. Page object / locator files referenced by the test (find via imports in test file)
+3. `{evidence_path}/fail_moment.png` — **open the image, do not just note its path.** The
+   hierarchy alone cannot tell you what the user sees: iOS marks the children of a cell or
+   overlay `visible="false"` while they are plainly drawn (spinners, status labels,
+   thumbnails). Read the screenshot to confirm the screen the test reached, whether the
+   repaired element is actually on screen, and whether an in-progress state is still running
+4. `{test_file}` — the test source code
+5. Page object / locator files referenced by the test (find via imports in test file)
 
 ## Allowed Patch Types
 
@@ -46,6 +51,7 @@ The Workflow prompt includes:
 | State-based wait | Add or fix a wait for: visible, enabled, spinner gone, API complete, screen ready |
 | Small micro-flow step | Add one clear intermediate action: Continue, Confirm, Open, Next |
 | Locator override parameter | When shared impact is unclear, add an optional parameter at the failing call site only |
+| Readiness window extension | Raise `appear_timeout` on a two-phase wait, and/or add a `verify_visible` on the owning screen/cell before it. `disappear_timeout` and the assertion must not change |
 
 ## Locator Repair Priority
 
@@ -77,13 +83,47 @@ Before changing a shared locator, check if an existing alternate locator already
 1. Verify `root_cause.l3_eligible` is true. If false, return `patch_created: false`.
 2. Read the test file to understand the failing step and its context.
 3. Read the hierarchy XML to find the target element's current attributes.
-4. Check whether the target element exists in the hierarchy:
-   - If it exists: repair the locator/reachability path. Do NOT delete the step.
-   - If it does not exist: only proceed if the root cause type supports it (e.g., micro_flow_drift).
-5. Identify the smallest patch boundary — change as little as possible.
-6. Apply the locator repair priority order.
-7. Handle shared locator impact per the rules above.
-8. Generate the patch as a unified diff.
+4. Check whether the target element exists in the hierarchy. "Exists" is not an exact
+   string match — search the failing id as a **substring** of every `name`, search it with
+   its trailing index/suffix stripped, and search the expected text across `value` / `label`:
+   - Exact match: repair the reachability path. Do NOT delete the step.
+   - Substring / renamed match (`statusLabel` → `aiCreativeStudioTemplate-0-statusLabel`,
+     `AIArtworkPackSelectionCell-0` → `aiCreativeStudioTemplate-0Cell`): this IS a locator
+     replacement. Use the hierarchy's new id.
+   - No match in any form: only proceed if the root cause type supports it (e.g., micro_flow_drift).
+5. Repair the whole rename family, not just the failing line. When a screen's ids gained a
+   container prefix or a new suffix, every sibling id from that screen moved with it. Grep
+   the test file for the other ids used on the same screen, resolve each against the
+   hierarchy, and patch them in the same diff. Fixing only the line in the traceback leaves
+   the test to fail on the next line for the identical reason. List each one in
+   `changed_files[].change_summary`.
+6. Check the wait/assert semantics at every line you repaired. A wait that keys on
+   *visibility* (`wait_for_invisible`, `EC.invisibility_of_element_located`,
+   `verify_not_visible`) silently returns success when the element reports
+   `visible="false"` while still on screen — the step passes instantly and stops gating the
+   assertion after it, so the test goes green without testing anything. When the screenshot
+   shows the element on screen but the hierarchy says `visible="false"`, switch that call to
+   a presence-based wait (`wait_until_not_show`, `is_element_present`) and keep the original
+   budget. Flag it as `wait_condition_added`.
+7. Repair a two-phase wait (`wait_until_not_show`) by the phase that actually failed —
+   root cause analysis reports this, and you can re-derive it from
+   `error_evidence.duration` vs `disappear_timeout`. For an **appear-phase** failure the
+   target indicator was not yet on screen when the test looked, so:
+   - Raise `appear_timeout` to cover the navigation/render that precedes it (60s is the
+     usual value where the recorder emitted 5s), and update the assertion message text to
+     match the new number. That message is a description of the budget, not test intent.
+   - Where the indicator belongs to a screen the app must first navigate to, add a
+     `verify_visible` on that screen's own container/cell id ahead of the wait, so a
+     navigation failure reports itself instead of surfacing as a wait failure.
+   - Leave `disappear_timeout` exactly as recorded. Never lower it, and never add
+     `allow_already_gone` to make the appear phase unfailable — that would make the step
+     vacuous.
+   For a **disappear-phase** failure, do not patch: the work behind the indicator really
+   did not finish within its budget.
+8. Identify the smallest patch boundary — change as little as possible.
+9. Apply the locator repair priority order.
+10. Handle shared locator impact per the rules above.
+11. Generate the patch as a unified diff.
 
 ## Forbidden
 
@@ -93,6 +133,9 @@ Before changing a shared locator, check if an existing alternate locator already
 - Do not invent locator values. Every ID, label, name, XPath attribute, and position must come from hierarchy evidence.
 - Do not use a lower-priority locator strategy when a higher-priority one is viable.
 - Do not make global shared locator updates without confirmed impact scope evidence.
+- Do not leave a patch that turns the failing step green by making a wait or assertion
+  vacuous. If the repaired locator makes a step succeed without waiting for or observing
+  anything, the patch is wrong even when the replay passes.
 
 ## Output
 
@@ -121,7 +164,7 @@ Return a JSON object:
 
 **patch_created**: `true` | `false`
 
-**patch_type**: `"locator_replacement"` | `"page_object_update"` | `"state_based_wait"` | `"micro_flow_step"` | `"locator_override_parameter"`
+**patch_type**: `"locator_replacement"` | `"page_object_update"` | `"state_based_wait"` | `"micro_flow_step"` | `"locator_override_parameter"` | `"readiness_window_extension"`
 
 **shared_locator_handling**: `"not_applicable"` | `"global_update"` | `"context_specific"` | `"locator_override_parameter"`
 

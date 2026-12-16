@@ -59,15 +59,15 @@ pytest SFT/tests/ -m "online"
 │                                                             │
 │  Input : run_id → 從 state.json 讀 deferred cases           │
 │  Output: healing_results.json, 更新的 state.json, report.html│
-│  AI?   : ✅ 每 case 一個 claude -p session                   │
+│  AI?   : ✅ 每 case 一個 AI session（codex / claude）        │
 │                                                             │
 │  for case in deferred_cases (sequential):                   │
 │                                                             │
 │  ┌──────────────────────────────────────────────────────┐   │
-│  │  heal_case() — 一個 claude -p session                 │   │
+│  │  heal_case() — 一個 AI session（可 resume）           │   │
 │  │                                                       │   │
 │  │  Input : case data (case_id, evidence_path, test_file)│   │
-│  │  Model : claude-opus-4-6                              │   │
+│  │  Model : codex gpt-5.6-luna (high) / claude CLI 預設  │   │
 │  │  Max turns: 50                                        │   │
 │  │  Timeout: 30 min                                      │   │
 │  │  cwd: TEST_PROJECT                                    │   │
@@ -138,7 +138,7 @@ pytest SFT/tests/ -m "online"
 | Trigger Phase 2 | state.json | Popen orchestrator.py | ❌ |
 | **Phase 2** ||||
 | orchestrator.py | run_id → state.json | loop over deferred cases | ❌ |
-| heal_case (claude -p) | case data + evidence files | result.json | ✅ |
+| heal_case (codex / claude) | case data + evidence files | result.json | ✅ |
 | ├─ Read evidence | evidence files | internal context | ✅ |
 | ├─ Root cause | evidence content | type, confidence, l3_eligible | ✅ |
 | ├─ Generate patch | root cause + source files | Edit to source files | ✅ |

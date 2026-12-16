@@ -83,6 +83,39 @@ Immediate healing 是 L3 的更嚴格子集。
 | `major_workflow_change` | High | 不可以 | 不可以 |
 | `flaky_suspect` | 未定 | 不直接 L3 | 不可以 |
 
+## Two-Phase Wait 判讀規則
+
+`assert actions.wait_until_not_show(by, value, appear_timeout=A, disappear_timeout=D)`
+有兩個獨立預算，兩個 phase 都會回傳 `False`，而自動產生的 assertion message
+同時提到兩者（`"did not appear within As or is still shown after Ds"`），
+因此**訊息本身無法判斷是哪一個 phase 失敗**。
+
+必須先用 `metadata.json` 的 `error_evidence.duration` 與 `D` 比較：
+
+| 條件 | 失敗的 phase | Healing Risk | L3 |
+|---|---|---|---|
+| `duration` < `D` | Appear —指示元素在 `A` 內找不到，完成預算根本沒開始跑 | Low（`readiness_wait_drift`） | 可以 |
+| `duration` >= `D` | Disappear —指示元素出現後，撐滿整個完成預算仍未消失 | High —後端工作確實沒完成 | 不可以 |
+
+Appear phase 失敗代表 App 還沒導航到擁有該指示元素的畫面，測試就放棄了
+（recorder 產出的預設值通常是 `appear_timeout=5`）。修法是 state-based wait：
+放大 `A`，必要時在前面加一個該畫面容器的 `verify_visible`。
+`D` 與 assertion 不動，所以真正失敗的生成仍然會 fail。
+
+放大 `A` **不是** timeout bypass。它只延長「測試願意觀察多久」，
+不會降低「測試要求什麼」。反過來說，一個在按下 Generate 後 5 秒就放棄的測試
+根本沒有觀察到生成過程，並不存在需要保護的品質訊號。
+
+### 證據時間差
+
+`fail_moment.png` 與 `fail_moment_hierarchy.xml` 是在 exception 傳播之後才收集的，
+比測試放棄的時間點晚數秒。因此：
+
+- 快照裡出現 `Processing...`、spinner、`In progress` 等進行中指示，
+  **不能**用來推論 `server_busy` / `generation_fail`。
+- 測試在短 timeout 內找不到、但快照裡存在的元素，
+  正好證明該元素是在測試停止等待之後才出現 → `readiness_wait_drift`，可 healing。
+
 ## Low-Risk Healing 定義
 
 以下修補屬於 low-risk healing：
@@ -93,6 +126,7 @@ Immediate healing 是 L3 的更嚴格子集。
 | Page object locator update | 只更新 page object 裡的 locator 或等待條件，不改 test assertion |
 | State-based wait | 等待 visible、enabled、spinner gone、API complete、screen ready 等明確狀態 |
 | Small micro-flow step | 只新增一個語意明確的中介操作，例如 Continue、Confirm、Open、Next |
+| Readiness window extension | 放大 two-phase wait 的 `appear_timeout`，或在其前面加上所屬畫面的 `verify_visible`；`disappear_timeout` 與 assertion 不變 |
 
 以下修補不屬於 low-risk：
 
@@ -165,6 +199,9 @@ matrix decision
 5. Medium risk 不走 L3，先走 L2 / manual review。
 6. High risk 不 healing。
 7. L3 成功後 final status 必須是 `pass_with_healing`。
+8. Two-phase wait 失敗必須先用 `error_evidence.duration` 對照 `disappear_timeout`
+   判斷 phase；appear phase 失敗歸 `readiness_wait_drift`（可 L3），
+   disappear phase 失敗才歸 `server_busy` / `generation_fail`（不可 L3）。
 
 ## 待討論
 

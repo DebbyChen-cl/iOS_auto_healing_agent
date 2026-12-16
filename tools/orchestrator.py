@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """
 Phase 2 orchestrator.
-- One claude -p session per case (via --session-id / --resume): analyze + patch only.
+- One AI session per case (codex or claude, see tools/ai_backend.py): analyze + patch only.
 - Orchestrator (this process) runs replay.py directly and drives the
-  replay -> re-analyze loop — claude never executes pytest itself.
+  replay -> re-analyze loop — the AI never executes pytest itself.
 - State update + report via Python scripts (no AI)
+
+Backend selection (default: codex / GPT-5.6 Luna, reasoning effort high):
+    python3 orchestrator.py <run_id> --backend codex
+    python3 orchestrator.py <run_id> --backend claude
+    HEALING_AI_BACKEND=claude python3 orchestrator.py <run_id>
 """
 
+import argparse
 import json
 import os
 import subprocess
 import sys
-import threading
 import time
-import uuid
+
+from ai_backend import BACKENDS, DEFAULT_BACKEND, make_backend
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 HEALING_PROJECT = os.environ.get(
@@ -25,9 +31,12 @@ TEST_PROJECT = os.environ.get(
 )
 MAX_ATTEMPTS = 10
 REPLAY_TIMEOUT = 5400  # 90 min — some cases run long test flows
-CLAUDE_TURN_TIMEOUT = 900  # 15 min — one analyze/patch turn, no test execution inside it
+AI_TURN_TIMEOUT = 900  # 15 min — one analyze/patch turn, no test execution inside it
 
-AGENT_MD = os.path.join(HEALING_PROJECT, '.claude', 'agents', 'analyze-and-patch.md')
+# The single instruction source, read identically by the codex and claude
+# backends. (.claude/agents/analyze-and-patch.md is a symlink to it, kept for the
+# backup workflow/auto_healing.js entry point.)
+AGENT_MD = os.path.join(HEALING_PROJECT, 'auto_healing_skills', 'analyze-and-patch', 'SKILL.md')
 
 DECISION_SCHEMA = {
     'type': 'object',
@@ -35,7 +44,8 @@ DECISION_SCHEMA = {
     'properties': {
         'root_cause': {
             'type': 'object',
-            'required': ['type', 'confidence', 'reason', 'healable', 'l3_eligible'],
+            'required': ['type', 'confidence', 'reason', 'healable', 'l3_eligible',
+                         'retry_eligible'],
             'properties': {
                 'type': {'type': 'string'},
                 'confidence': {'type': 'number'},
@@ -44,6 +54,10 @@ DECISION_SCHEMA = {
                 'excluded_causes': {'type': 'array', 'items': {'type': 'string'}},
                 'healable': {'type': 'boolean'},
                 'l3_eligible': {'type': 'boolean'},
+                # True only for the Re-run lane: transient transport/crash/service
+                # noise that no code change can fix, where running the case again is
+                # the remedy. Drives the no-code-change re-run below.
+                'retry_eligible': {'type': 'boolean'},
                 'blocking_impact': {'type': 'string'},
                 'healing_risk': {'type': 'string'},
                 'allowed_patch_boundary': {'type': 'string'},
@@ -56,9 +70,21 @@ DECISION_SCHEMA = {
             'properties': {
                 'patch_created': {'type': 'boolean'},
                 'patch_type': {'type': 'string'},
-                'changed_files': {'type': 'array'},
+                'changed_files': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'file': {'type': 'string'},
+                            'change_summary': {'type': 'string'},
+                        },
+                    },
+                },
                 'diff_summary': {'type': 'string'},
                 'shared_locator_handling': {'type': 'string'},
+                # Test files using the same drifted locator, found but deliberately
+                # not patched: they were not replayed in this run.
+                'impacted_tests': {'type': 'array', 'items': {'type': 'string'}},
                 'risk_flags': {'type': 'array', 'items': {'type': 'string'}},
                 'reason': {'type': 'string'},
             },
@@ -72,55 +98,6 @@ def _log(msg):
     print(f'[{ts}] {msg}', flush=True)
 
 
-def _describe_tool(name, tool_input):
-    tool_input = tool_input or {}
-    if name == 'Bash':
-        cmd = tool_input.get('command', '')
-        desc = tool_input.get('description', '')
-        return f'Bash: {desc or cmd[:160]}'
-    if name == 'Edit':
-        return f'editing {tool_input.get("file_path", "?")}'
-    if name == 'Write':
-        return f'writing {tool_input.get("file_path", "?")}'
-    if name == 'Read':
-        return f'reading {tool_input.get("file_path", "?")}'
-    return name
-
-
-def _print_stream_event(case_id, obj):
-    """Print a single stream-json event from the claude turn as a
-    human-readable progress line. Pure printing — no extra AI calls."""
-    etype = obj.get('type')
-
-    if etype == 'assistant':
-        for block in obj.get('message', {}).get('content', []):
-            btype = block.get('type')
-            if btype == 'text':
-                text = block.get('text', '').strip()
-                if text:
-                    _log(f'  [{case_id}] {text}')
-            elif btype == 'tool_use' and block.get('name') != 'StructuredOutput':
-                _log(f'  [{case_id}] → {_describe_tool(block.get("name"), block.get("input"))}')
-
-    elif etype == 'user':
-        for block in obj.get('message', {}).get('content', []):
-            if block.get('type') != 'tool_result':
-                continue
-            content = block.get('content')
-            if isinstance(content, list):
-                content = '\n'.join(
-                    c.get('text', '') for c in content if isinstance(c, dict)
-                )
-            if isinstance(content, str) and content.strip():
-                snippet = '\n'.join(content.strip().splitlines()[:15])
-                for snippet_line in snippet.splitlines():
-                    _log(f'  [{case_id}]     {snippet_line}')
-
-    elif etype == 'result':
-        _log(f'  [{case_id}] turn done: {obj.get("num_turns", "?")} turns, '
-             f'{obj.get("duration_ms", "?")}ms')
-
-
 def _read_agent_instructions():
     with open(AGENT_MD, 'r', encoding='utf-8') as f:
         content = f.read()
@@ -128,56 +105,6 @@ def _read_agent_instructions():
         end = content.index('---', 3)
         content = content[end + 3:].strip()
     return content
-
-
-# ─── One claude turn: analyze + patch (no test execution) ────────────────────
-
-def _run_claude_turn(prompt, session_id, resume, case_id):
-    """Run one headless claude turn. Returns the validated decision dict
-    (root_cause/patch) from structured_output, or None on failure/timeout."""
-    cmd = ['claude', '-p', prompt, '--max-turns', '30',
-           '--permission-mode', 'acceptEdits',
-           '--output-format', 'stream-json', '--verbose',
-           '--json-schema', json.dumps(DECISION_SCHEMA)]
-    cmd += ['--resume', session_id] if resume else ['--session-id', session_id]
-
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1, cwd=TEST_PROJECT,
-    )
-
-    timed_out = threading.Event()
-    timer = threading.Timer(CLAUDE_TURN_TIMEOUT, lambda: (timed_out.set(), proc.kill()))
-    timer.start()
-
-    structured = None
-    result_obj = None
-    try:
-        for line in proc.stdout:
-            line = line.rstrip('\n')
-            if not line.strip():
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                _log(f'  [{case_id}] {line}')
-                continue
-            _print_stream_event(case_id, obj)
-            if obj.get('type') == 'result':
-                result_obj = obj
-                structured = obj.get('structured_output')
-        proc.wait()
-    finally:
-        timer.cancel()
-
-    if timed_out.is_set():
-        _log(f'  [{case_id}] claude turn timed out ({CLAUDE_TURN_TIMEOUT}s)')
-        return None
-    if proc.returncode != 0 or structured is None:
-        err = (result_obj or {}).get('result')
-        _log(f'  [{case_id}] claude turn failed (exit {proc.returncode}): {err}')
-        return None
-    return structured
 
 
 # ─── Replay: plain Python subprocess, no Bash-tool timeout involved ──────────
@@ -213,14 +140,13 @@ def _run_replay(case, context_file=None, not_healed_reason=None):
 
 # ─── One case: analyze -> patch -> replay -> re-analyze loop ──────────────────
 
-def heal_case(case, run_id):
+def heal_case(case, run_id, backend):
     case_id = case['case_id']
     result_dir = os.path.join(HEALING_PROJECT, 'runs', run_id, 'analysis', case_id)
     os.makedirs(result_dir, exist_ok=True)
     result_path = os.path.join(result_dir, 'result.json')
     context_path = os.path.join(result_dir, 'context.json')
 
-    session_id = str(uuid.uuid4())
     instructions = _read_agent_instructions()
 
     def _write_result(root_cause, patch, replay_status, attempts, healed):
@@ -235,8 +161,30 @@ def heal_case(case, run_id):
         return result
 
     def _give_up(root_cause, patch, reason):
+        # The Re-run lane: the agent found no test-code defect but identified the
+        # failure as transient (WDA/Appium transport error, crash, service-side
+        # generation error). Nothing to patch and nothing for a human to fix — the
+        # remedy is to run the same test again, unchanged, exactly once. Without
+        # this the case ended as `not_healed` and the next scheduled run rediscovered
+        # it from scratch.
+        if (root_cause or {}).get('retry_eligible'):
+            _log(f'  [{case_id}] transient failure — one no-code-change re-run...')
+            replay_result = _run_replay(case)
+            if replay_result.get('test_passed'):
+                return _write_result(root_cause, patch, 'pass_after_retry', 1, False)
+            # It failed again: the test already reported its real result into this
+            # run, so do not add a second, skipped item for it.
+            return _write_result(root_cause, patch,
+                                 replay_result.get('replay_status', 'fail'), 1, False)
+
         replay_result = _run_replay(case, not_healed_reason=reason)
         return _write_result(root_cause, patch, replay_result.get('replay_status', 'not_healed'), 0, False)
+
+    triage = case.get('phase1_triage') or {}
+    triage_line = ''
+    if triage.get('preliminary_category'):
+        triage_line = (f"\nPhase 1 triage: {triage['preliminary_category']}"
+                       f"{' — ' + triage['reason'] if triage.get('reason') else ''}")
 
     initial_prompt = f"""{instructions}
 
@@ -248,17 +196,17 @@ Error: {case.get('error_summary', 'unknown')}
 Error type: {case.get('error_type', 'unknown')}
 Evidence: {TEST_PROJECT}/{case.get('evidence_path', '')}
 Test file: {TEST_PROJECT}/{case.get('test_file', '')}
-Test project root: {TEST_PROJECT}
+Test project root: {TEST_PROJECT}{triage_line}
 
 Steps:
 1. Read evidence files, classify root cause, determine L3 eligibility.
 2. If NOT L3-eligible: do not patch. Return your decision with patch.patch_created=false and patch.reason set.
-3. If L3-eligible: generate the smallest patch and apply it directly to the source files in the test project (use Edit). Then return your decision with the patch details filled in.
+3. If L3-eligible: generate the smallest patch and edit the source files in the test project directly. Then return your decision with the patch details filled in.
 
 You will NOT run the test yourself — a separate process replays it and will come back to you with the result if it fails. Just return your analysis and patch decision as structured output now."""
 
     _log(f'  [{case_id}] starting analyze+patch turn...')
-    decision = _run_claude_turn(initial_prompt, session_id, resume=False, case_id=case_id)
+    decision = backend.run_turn(initial_prompt, case_id)
     if decision is None:
         return None
 
@@ -295,12 +243,12 @@ You will NOT run the test yourself — a separate process replays it and will co
 Test output (tail):
 {replay_result.get('stdout', '')[-2000:]}
 
-Re-analyze using this new evidence — you already have full context from before, no need to re-read the evidence files unless the new error suggests something you missed. Generate a DIFFERENT patch than before targeting the actual new failure. Apply it directly to the source files (use Edit). If you now determine the case is not fixable or not L3-eligible, set patch.patch_created=false with patch.reason and do not edit anything further.
+Re-analyze using this new evidence — you already have full context from before, no need to re-read the evidence files unless the new error suggests something you missed. Generate a DIFFERENT patch than before targeting the actual new failure. Apply it directly to the source files. If you now determine the case is not fixable or not L3-eligible, set patch.patch_created=false with patch.reason and do not edit anything further.
 
 Return your updated decision as structured output."""
 
         _log(f'  [{case_id}] re-analyzing after failed attempt {attempts}...')
-        decision = _run_claude_turn(reanalyze_prompt, session_id, resume=True, case_id=case_id)
+        decision = backend.run_turn(reanalyze_prompt, case_id)
         if decision is None:
             break
 
@@ -320,9 +268,26 @@ def _run_git(args, cwd):
     return subprocess.run(['git'] + args, cwd=cwd, capture_output=True, text=True)
 
 
-def _commit_and_push_healing_changes(run_id, healed_count, total_count):
+def _commit_and_push_healing_changes(run_id, case_ids):
     """After heal completes, if any patches were applied to the test project,
-    commit them on a new branch '{current_branch}_YYMMDD_hhmmss' and push it."""
+    commit them onto this run's single heal branch and push it.
+
+    One branch per RUN, not per case: the caller now invokes the orchestrator
+    once per freshly-deferred case as it fails (see auto_healing.py's
+    heal_case_now), so this runs once per healed case instead of once at the
+    very end — but every one of those calls must land on the SAME branch
+    '{base_branch}_{run_id}', not mint a fresh one each time. The base branch
+    is recorded into a marker file the first time this run commits anything,
+    because by the second call HEAD is already on the heal branch — there is
+    nothing left to derive the original branch name from.
+
+    Opt-out: the calling test project can export AUTO_HEALING_CREATE_BRANCH=0
+    (see iosRecorder_v2/pytest/config.py) to keep patches uncommitted — this
+    stages the whole working tree, not just the patched files."""
+    if os.environ.get('AUTO_HEALING_CREATE_BRANCH', '1').strip().lower() in ('0', 'false', 'no', 'off'):
+        _log('  [git] AUTO_HEALING_CREATE_BRANCH is off — leaving patches uncommitted')
+        return
+
     status = _run_git(['status', '--porcelain'], TEST_PROJECT)
     if status.returncode != 0:
         _log(f'  [git] status check failed: {status.stderr.strip()}')
@@ -331,20 +296,36 @@ def _commit_and_push_healing_changes(run_id, healed_count, total_count):
         _log('  [git] no changes to commit, skipping')
         return
 
-    branch = _run_git(['rev-parse', '--abbrev-ref', 'HEAD'], TEST_PROJECT).stdout.strip()
-    if not branch or branch == 'HEAD':
+    current_branch = _run_git(['rev-parse', '--abbrev-ref', 'HEAD'], TEST_PROJECT).stdout.strip()
+    if not current_branch or current_branch == 'HEAD':
         _log('  [git] could not determine current branch, skipping commit')
         return
 
-    new_branch = f'{branch}_{time.strftime("%y%m%d_%H%M%S")}'
+    base_branch_marker = os.path.join(HEALING_PROJECT, 'runs', run_id, '.base_branch')
+    if os.path.exists(base_branch_marker):
+        with open(base_branch_marker, 'r', encoding='utf-8') as f:
+            base_branch = f.read().strip()
+    else:
+        base_branch = current_branch
+        with open(base_branch_marker, 'w', encoding='utf-8') as f:
+            f.write(base_branch)
+
+    heal_branch = f'{base_branch}_{run_id}'
+
+    if current_branch != heal_branch:
+        branch_exists = _run_git(['rev-parse', '--verify', heal_branch], TEST_PROJECT).returncode == 0
+        checkout = _run_git(
+            ['checkout', heal_branch] if branch_exists else ['checkout', '-b', heal_branch],
+            TEST_PROJECT,
+        )
+        if checkout.returncode != 0:
+            _log(f'  [git] checkout {heal_branch} failed: {checkout.stderr.strip()}')
+            return
 
     steps = [
-        (['checkout', '-b', new_branch], 'create branch'),
         (['add', '-A'], 'stage changes'),
-        (['commit', '-m',
-          f'Auto-heal: apply patches from run {run_id} ({healed_count}/{total_count} healed)'],
-         'commit'),
-        (['push', '-u', 'origin', new_branch], 'push'),
+        (['commit', '-m', f'Auto-heal: {", ".join(case_ids) or run_id} (run {run_id})'], 'commit'),
+        (['push', '-u', 'origin', heal_branch], 'push'),
     ]
     for args, desc in steps:
         result = _run_git(args, TEST_PROJECT)
@@ -352,13 +333,14 @@ def _commit_and_push_healing_changes(run_id, healed_count, total_count):
             _log(f'  [git] {desc} failed: {result.stderr.strip()}')
             return
 
-    _log(f'  [git] committed and pushed changes to {new_branch}')
+    _log(f'  [git] committed and pushed changes to {heal_branch}')
 
 
 # ─── Main ───────────────────────────────────────────────────────────────────
 
-def main(run_id, deferred_cases):
-    _log(f'Phase 2 start: {len(deferred_cases)} deferred cases')
+def main(run_id, deferred_cases, backend_name=None, model=None, reasoning_effort=None, finalize=True):
+    backend_name = backend_name or DEFAULT_BACKEND
+    _log(f'Phase 2 start: {len(deferred_cases)} deferred cases (AI backend: {backend_name})')
 
     healing_results = []
 
@@ -366,7 +348,25 @@ def main(run_id, deferred_cases):
         case_id = case['case_id']
         _log(f'── Case: {case_id} ──')
 
-        result = heal_case(case, run_id)
+        # A fresh backend per case == a fresh conversation per case.
+        try:
+            backend = make_backend(backend_name, cwd=TEST_PROJECT, schema=DECISION_SCHEMA,
+                                   log=_log, timeout=AI_TURN_TIMEOUT,
+                                   model=model, reasoning_effort=reasoning_effort)
+        except (RuntimeError, ValueError) as e:
+            _log(f'  [{case_id}] AI backend unavailable: {e}')
+            healing_results.append({
+                'case_id': case_id,
+                'root_cause': None, 'patch': None, 'replay': None,
+                'healed': False, 'attempts': 0, 'final_status': 'fail',
+            })
+            continue
+
+        _log(f'  [{case_id}] using {backend.describe()}')
+        try:
+            result = heal_case(case, run_id, backend)
+        finally:
+            backend.cleanup()
 
         if result:
             healing_results.append({
@@ -391,13 +391,26 @@ def main(run_id, deferred_cases):
     # ── Finalize (Python, no AI) ──
     _log('── Finalize ──')
 
+    # Phase 2 now runs once per failing test as it happens (auto_healing.py's
+    # heal_case_now), so this file is written many times per test run instead
+    # of once — merge onto whatever is already there instead of overwriting,
+    # so it still reflects every case healed so far, not just this call's.
     results_path = os.path.join(HEALING_PROJECT, 'runs', run_id, 'healing_results.json')
+    merged_results = {}
+    if os.path.exists(results_path):
+        with open(results_path, 'r', encoding='utf-8') as f:
+            for h in json.load(f):
+                merged_results[h['case_id']] = h
+    for h in healing_results:
+        merged_results[h['case_id']] = h
+    merged_results = list(merged_results.values())
     with open(results_path, 'w', encoding='utf-8') as f:
-        json.dump(healing_results, f, indent=2, ensure_ascii=False)
+        json.dump(merged_results, f, indent=2, ensure_ascii=False)
 
     subprocess.run(
         ['python3', os.path.join(TOOLS_DIR, 'update_state.py'),
-         run_id, results_path, HEALING_PROJECT],
+         run_id, results_path, HEALING_PROJECT]
+        + ([] if finalize else ['--in-progress']),
     )
     subprocess.run(
         ['python3', os.path.join(TOOLS_DIR, 'generate_report.py'),
@@ -407,21 +420,37 @@ def main(run_id, deferred_cases):
     healed_count = sum(1 for h in healing_results if h['healed'])
     _log(f'Done: {healed_count}/{len(deferred_cases)} healed')
 
-    _commit_and_push_healing_changes(run_id, healed_count, len(deferred_cases))
+    _commit_and_push_healing_changes(run_id, [h['case_id'] for h in healing_results])
 
     return healing_results
 
 
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog='orchestrator.py',
+        description='Auto-healing Phase 2: analyze, patch and replay deferred cases.',
+    )
+    parser.add_argument('run_id')
+    parser.add_argument('cases_json_path', nargs='?',
+                        help='deferred cases JSON; defaults to reading state.json')
+    parser.add_argument('--backend', choices=BACKENDS, default=DEFAULT_BACKEND,
+                        help=f'AI CLI used for analyze+patch (default: {DEFAULT_BACKEND})')
+    parser.add_argument('--model', default=None,
+                        help='override the backend model id')
+    parser.add_argument('--reasoning-effort', default=None,
+                        help='codex only: model_reasoning_effort (default: high)')
+    parser.add_argument('--in-progress', action='store_true',
+                        help='mid-run call for one freshly-deferred case; leave '
+                             'state.json open for the cases still to come in this run')
+    return parser.parse_args(argv)
+
+
 if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print('Usage: python orchestrator.py <run_id> [cases_json_path]')
-        print('  If cases_json_path not given, reads deferred cases from state.json')
-        sys.exit(1)
+    args = _parse_args(sys.argv[1:])
+    rid = args.run_id
 
-    rid = sys.argv[1]
-
-    if len(sys.argv) >= 3:
-        with open(sys.argv[2], 'r', encoding='utf-8') as f:
+    if args.cases_json_path:
+        with open(args.cases_json_path, 'r', encoding='utf-8') as f:
             cases = json.load(f)
     else:
         state_path = os.path.join(HEALING_PROJECT, 'runs', rid, 'state.json')
@@ -437,6 +466,11 @@ if __name__ == '__main__':
                     'error_type': c.get('error_type'),
                     'evidence_path': c.get('evidence_path'),
                     'test_file': c.get('test_file'),
+                    'phase1_triage': {
+                        'preliminary_category': (c.get('scheduling') or {}).get('preliminary_category'),
+                        'reason': (c.get('scheduling') or {}).get('reason'),
+                    },
                 })
 
-    main(rid, cases)
+    main(rid, cases, backend_name=args.backend, model=args.model,
+         reasoning_effort=args.reasoning_effort, finalize=not args.in_progress)

@@ -44,11 +44,11 @@
                               ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                     Phase 2: After AT Run                          │
-│                   （orchestrator.py + claude -p）                    │
+│              （orchestrator.py + codex exec / claude -p）            │
 │                                                                     │
 │  for each case (sequential):                                        │
 │  ┌──────────────────────────────────────────────────┐               │
-│  │ 一個 claude -p session（max-turns 50）              │               │
+│  │ 一個 AI session（codex 或 claude，可 resume）        │               │
 │  │                                                    │               │
 │  │  ┌─ Read evidence ──── 只讀一次                     │               │
 │  │  ├─ Root cause 分類                                │               │
@@ -81,13 +81,13 @@
 ├── WORKFLOW.md                  # 詳細流程圖（含 input/output）
 ├── SPEC/                        # 14 份規格文件
 ├── .claude/agents/
-│   └── analyze-and-patch.md     # 合併的 root-cause + patch agent（opus 4.6）
+│   └── analyze-and-patch.md     # symlink → auto_healing_skills/analyze-and-patch/SKILL.md（備用 workflow 用）
 ├── auto_healing_skills/         # Sub-agent skills（保留作為規則參考）
 │   ├── auto-healing-root-cause/       SKILL.md
 │   ├── auto-healing-patch-generation/ SKILL.md
 │   └── (其他 reference skills)
 ├── tools/                       # Python 工具（無 AI）
-│   ├── orchestrator.py          # Phase 2 主控（每 case 一個 claude -p session）
+│   ├── orchestrator.py          # Phase 2 主控（每 case 一個 AI session）
 │   ├── replay.py                # 跑 pytest，解析結果，回傳 JSON
 │   ├── update_state.py          # 更新 state.json
 │   └── generate_report.py       # 從 state.json 產生 HTML report（固定模板）
@@ -164,9 +164,9 @@ pytest 執行 test case
 
 ## Phase 2 流程（orchestrator.py）
 
-### 核心設計：一個 case = 一個 claude -p session
+### 核心設計：一個 case = 一個 AI session
 
-每個 deferred case 由一個 `claude -p --max-turns 50` session 處理全部工作：
+每個 deferred case 由一個 AI session（`codex exec` 或 `claude -p`，見 `tools/ai_backend.py`）處理全部工作：
 analyze → patch → replay（Bash）→ re-analyze（同 session）→ loop。
 
 Re-analyze 不開新 session — evidence 已在 context 中，只需看新 error。
@@ -194,9 +194,9 @@ Re-analyze 不開新 session — evidence 已在 context 中，只需看新 erro
 
 | 項目 | 值 |
 |------|-----|
-| 定義位置 | `.claude/agents/analyze-and-patch.md` |
-| Model | `claude-opus-4-6` |
-| 呼叫方式 | `claude -p`（orchestrator subprocess） |
+| 定義位置 | `auto_healing_skills/analyze-and-patch/SKILL.md`（唯一來源，兩個 backend 讀同一份） |
+| Model | codex: `gpt-5.6-luna`（reasoning `high`，預設）／claude: CLI 預設 model |
+| 呼叫方式 | `codex exec` 或 `claude -p`（orchestrator subprocess，`--backend` 切換） |
 | 職責 | 讀 evidence → root cause 分類 → L3 判定 → patch 生成 → apply patch → replay loop → 寫 result.json |
 | 工具 | Read, Edit, Bash, Write |
 

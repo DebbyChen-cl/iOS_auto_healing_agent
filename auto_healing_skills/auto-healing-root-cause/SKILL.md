@@ -56,8 +56,104 @@ Assertion errors are symptoms, never root causes. Start from the fail screenshot
 |-----------------|---------|
 | Element Not Found | Test tried to find/tap/interact with an element that was not located |
 | Compare Fail | Image or screen comparison did not match expected result |
+| Two-Phase Wait | An `assert actions.wait_until_not_show(...)` (or any appear-then-disappear wait) returned `False` |
+
+### Step 1.5: Evidence is captured AFTER the failure, not at the failure instant
+
+`fail_moment.png` and `fail_moment_hierarchy.xml` are collected by the pytest
+hook once the exception has already propagated — seconds later than the moment
+the test gave up. So the snapshot answers "what is on screen now", never "what
+was on screen when the lookup ran".
+
+This single fact flips the reading of the most common evidence pattern:
+
+| Pattern | Wrong reading | Correct reading |
+|---------|---------------|-----------------|
+| Test failed to find X within a short timeout, and X **is** in the fail hierarchy | "X was there, so the wait/locator was fine — the product must be at fault" | X arrived **after** the test stopped looking. The window was too short: `readiness_wait_drift`, healable |
+| An in-progress indicator (`Processing...`, spinner, `In progress`) is in the fail hierarchy | "A job is still running, so this is `server_busy` / `generation_fail`" | Only true if the test actually waited out its completion budget. Check the duration first — see Step 2c |
+
+Never conclude `server_busy`, `generation_fail`, `product_bug_suspected`, or
+"active generation not completed" from the mere presence of an in-progress
+indicator in the post-failure snapshot. That indicator is expected to be on
+screen during a long generation; its presence says nothing about whether the
+test waited long enough.
+
+### Step 2c: Two-Phase Wait — decide WHICH phase failed before anything else
+
+`wait_until_not_show(by, value, appear_timeout=A, disappear_timeout=D)` runs two
+independent budgets and returns `False` from either one. The generated assertion
+message names both (`"did not appear within As or is still shown after Ds"`), so
+the message alone cannot tell you which fired. **The message is ambiguous; the
+duration is not.**
+
+Read `metadata.json` → `error_evidence.duration` (the pytest `call`-phase
+duration for the whole test body) and compare it to `D`:
+
+| Condition | Which phase failed | Classification |
+|-----------|-------------------|----------------|
+| `duration` < `D` | **Appear phase.** The element was not findable within `A`; the disappear budget never started | `readiness_wait_drift` — healable, L3-eligible |
+| `duration` >= `D` | **Disappear phase.** The element was seen and then stayed on screen for the full completion budget | The work behind it really did not finish — `server_busy` / `generation_fail`. Not healable |
+
+`duration` is the whole test body, so it only stands in for the failing wait when that
+wait is the test's **only** long wait. Read the test file first: if any long wait ran
+before the failing step, `duration >= D` proves nothing and must not be used to declare
+a disappear-phase failure. Fall back to the step evidence timestamps, and failing that to
+the screenshot — an indicator still rendering is appear-phase `readiness_wait_drift`, a
+terminal `Error` / `Failed` result is `generation_fail` and belongs in the re-run lane.
+
+The appear phase is the far more common failure and the one that gets
+misclassified. It means the app had not yet reached the screen that owns the
+indicator when the test looked — a navigation or render that outran a short `A`
+(recorded defaults are typically `appear_timeout=5`). The correct repair is a
+state-based wait: raise `A` and/or wait for the owning screen/cell to be ready
+first. `D` and the assertion stay untouched, so nothing is bypassed.
+
+Worked example — a case this rule exists to stop being got wrong:
+
+> `assert wait_until_not_show('aiCreativeStudioTemplate-0-statusLabel',
+> appear_timeout=5, disappear_timeout=1200)` fails; `duration` is 73s; the fail
+> hierarchy shows `aiCreativeStudioTemplate-0-statusLabel` with value
+> `Processing...`.
+>
+> 73s < 1200s, so the disappear phase never ran — the test never waited on the
+> generation at all. It gave up 5s after tapping Generate, before the My AI
+> Artwork grid had rendered. `readiness_wait_drift`, healable, `l3_eligible:
+> true`. Calling this `server_busy` because the screenshot says `Processing...`
+> is exactly the error: the label is in the snapshot *because* it appeared after
+> the test stopped waiting.
+
+### Step 2a-0: Element Not Found — First search the hierarchy for a RENAMED id
+
+Run this before the screenshot question below. `element_not_found` only means the
+searched string had no exact match; the same element is very often still there
+under a new id. Search `fail_moment_hierarchy.xml` for the failing locator value
+as a **substring**, and for the element's expected text/label:
+
+| Search | Finds |
+|--------|-------|
+| old id as a substring of any `name` | namespaced/prefixed rename — `statusLabel` → `aiCreativeStudioTemplate-0-statusLabel` |
+| old id with its trailing index or suffix stripped | re-indexed or re-suffixed rename — `AIArtworkPackSelectionCell-0` → `aiCreativeStudioTemplate-0Cell` |
+| the expected text in any `value` / `label` | the same control renamed with no shared substring |
+
+A hit means the screen and the element are correct and only the id moved:
+classify `locator_drift`, `healable: true`, `l3_eligible: true`, and skip the
+screenshot branch entirely. Record the old → new pair in `reason`.
+
+Renames usually arrive in families — when one id gained a container prefix, the
+sibling ids on that screen almost certainly did too. State that in
+`allowed_patch_boundary` so patch generation repairs every occurrence rather
+than only the failing line.
 
 ### Step 2a: Element Not Found — Is the target element visible in the fail screenshot?
+
+Only reach this step when Step 2a-0 found no renamed match.
+
+**Never read the hierarchy's `visible` attribute as "on screen".** iOS reports
+`visible="false"` for the children of a cell or overlay that are plainly drawn in
+the screenshot (progress spinners, status labels, thumbnail images). The
+screenshot decides what is on screen; the hierarchy decides what a locator can
+find. A transient indicator such as `Processing...` is therefore still
+`locator_drift`, not a timing or flow problem, when Step 2a-0 matched.
 
 **If YES (element is visible in screenshot):**
 
@@ -138,12 +234,58 @@ After classification, determine whether automated patch + replay + PR is allowed
 | Low | Medium | No — L2/manual | No |
 | Low | High | No — no healing | No |
 
+### Re-run Lane (no patch, no manual review)
+
+Some failures have no test-code defect to repair and nothing for a human to fix either:
+the correct remedy is to run the same case again, unchanged. Report these with
+`retry_eligible: true`, `l3_eligible: false`, `healable: false`:
+
+- Appium/WebDriverAgent transport failures — `Could not proxy command to the remote
+  server`, `timeout of NNNNNms exceeded` on a gesture, lost/invalid session,
+  `socket hang up`. Never repair these with gesture-parameter changes; the values would
+  be invented and the fault is not in the test.
+- `app_crash`, black screenshot, app not running.
+- Service-side failures the screen reports: a generated result in a terminal `Error` /
+  `Failed` state, server/quota/credit dialogs, offline dialogs — `generation_fail`,
+  `server_busy`.
+
+Choosing `not_healed` for a case that a re-run would have cleared is a miss, not a
+correct refusal.
+
 ### Allowed Low-Risk Patch Types (for L3)
 
 - Locator replacement (target element semantics unchanged, hierarchy evidence supports new locator)
 - Page object locator update (only locator or wait condition, not assertion)
 - State-based wait (visible, enabled, spinner gone, API complete, screen ready)
 - Small micro-flow step (single clear intermediate action: Continue, Confirm, Open, Next)
+- Readiness-window extension on a two-phase wait: raising `appear_timeout` (how
+  long the test looks for an indicator to show up), leaving `disappear_timeout`
+  and the assertion unchanged. This is a state-based wait repair, **not** a
+  timeout bypass — it lengthens how long the test is willing to observe, and
+  cannot make a failed generation look successful
+
+- Guarded bounded re-tap of an **idempotent navigation** action whose semantic
+  `tap_by_locator` did not transition: at most 3 attempts, each guarded by an
+  `is_element_present` check on the destination locator the next step already names,
+  followed by a bounded `verify_visible` on that same locator. "The tap is already
+  semantic" is not a reason to refuse. Never apply it to a purchase, generate, export,
+  share, upload or delete action.
+- Rename of a global affordance id into a per-item indexed family
+  (`ic delete` → `myStylePrompt-<n>DeleteButton`, a positional cell XPath →
+  `<prefix>-<n>Cell`) when the recorded container is present in the hierarchy and holds
+  that family. This is `locator_drift`, not `previous_step_not_completed`, and the
+  preceding gesture on the same item must be repaired in the same patch.
+  `Element (...) not found after N scrolls in container (...)` is an element-not-found:
+  search for a renamed family before considering any flow explanation.
+
+An incomplete immediately preceding selection is also a locator repair, rather
+than evidence-insufficient, when the failure hierarchy itself shows the source
+screen and a visible, enabled first row/cell with a unique accessibility id. If
+the recorded action targets a repeated generic child (such as a thumbnail shared
+by every album) or a non-semantic coordinate, replacing it with that first-cell
+id preserves the test intent and is L3-eligible. The patch must target the
+preceding selection action — never the missing downstream target/container — and
+the unique id must be present in the captured hierarchy.
 
 ### Never L3
 
@@ -169,6 +311,12 @@ Return `null` for fields you cannot confidently determine. Do not guess.
 - Do not treat assertion error itself as the root cause — it is always a symptom.
 - Do not exclude healing just because the top-level exception is AssertionError.
 - Do not assign `product_bug_suspected` without evidence that the product itself is broken.
+- Do not assign `server_busy`, `generation_fail`, or "generation still running" to a
+  two-phase wait failure without first checking `error_evidence.duration` against
+  `disappear_timeout` (Step 2c). A duration shorter than the completion budget proves
+  the test never waited on the job, so the job's state cannot be the root cause.
+- Do not treat an element's presence in `fail_moment_hierarchy.xml` as proof that the
+  test's wait window was long enough. The snapshot is taken after the failure (Step 1.5).
 
 ## Output
 
@@ -183,6 +331,7 @@ Return a JSON object matching this structure:
   "excluded_causes": ["product_bug — element exists in hierarchy", "flaky — no retry/history evidence"],
   "healable": true,
   "l3_eligible": true,
+  "retry_eligible": false,
   "immediate_l3_eligible": false,
   "blocking_impact": "low",
   "healing_risk": "low",

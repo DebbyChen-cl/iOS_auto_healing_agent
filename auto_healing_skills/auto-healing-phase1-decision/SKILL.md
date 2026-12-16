@@ -47,6 +47,15 @@ Start from the error evidence in metadata.json:
 | Server busy response | `server_busy` | retry |
 | Generation task returned failed/unavailable | `generation_fail` | retry |
 
+`generation_fail` and `server_busy` require the app or backend to report a
+failed/busy state. An in-progress indicator (`Processing...`, spinner,
+`In progress`) is not that signal — evidence is captured after the exception
+propagates, so a running job is routinely on screen when the real problem is
+that the test stopped waiting too early. If the failing call is a two-phase
+`wait_until_not_show` and `error_evidence.duration` is below its
+`disappear_timeout`, the completion budget never ran: defer to Lane C as
+`readiness_wait_drift`, do not classify it here.
+
 ### Blocking / Smoke Case Signals → Lane B
 
 Check the test identity (from metadata.json `identity` section or markers):
