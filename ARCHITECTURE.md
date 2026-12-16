@@ -82,9 +82,8 @@
 ├── SPEC/                        # 14 份規格文件
 ├── .claude/agents/
 │   └── analyze-and-patch.md     # symlink → auto_healing_skills/analyze-and-patch/SKILL.md（備用 workflow 用）
-├── auto_healing_skills/         # Sub-agent skills（保留作為規則參考）
-│   ├── auto-healing-root-cause/       SKILL.md
-│   ├── auto-healing-patch-generation/ SKILL.md
+├── auto_healing_skills/
+│   ├── analyze-and-patch/       SKILL.md  # Phase 2 唯一的 prompt（Codex / Claude 共用）
 │   └── (其他 reference skills)
 ├── tools/                       # Python 工具（無 AI）
 │   ├── orchestrator.py          # Phase 2 主控（每 case 一個 AI session）

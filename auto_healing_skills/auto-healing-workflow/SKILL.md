@@ -59,11 +59,11 @@ Always choose the earliest incomplete gate. Never skip from evidence directly to
 | Failure Evidence Collection | `auto-healing-failure-evidence` |
 | Previous Result History | `auto-healing-previous-result-history` |
 | Pass Baseline Retention | `auto-healing-pass-baseline` |
-| Failure Taxonomy | `auto-healing-failure-taxonomy` |
+| Failure Taxonomy | `analyze-and-patch` |
 | Immediate vs Deferred Scheduling | `auto-healing-scheduling-decision` |
 | Retry Policy | `auto-healing-retry-policy` |
-| L3 Healing Eligibility | `auto-healing-l3-eligibility` |
-| Patch Generation | `auto-healing-patch-generation` |
+| L3 Healing Eligibility | `analyze-and-patch` |
+| Patch Generation | `analyze-and-patch` |
 | Replay Verification | `auto-healing-replay-verification` |
 | Final Reconciliation | `auto-healing-final-reconciliation` |
 | HTML Report Approval | `auto-healing-html-report-approval` |

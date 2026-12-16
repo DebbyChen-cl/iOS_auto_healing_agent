@@ -161,8 +161,6 @@ def main():
 
     skills = [
         'auto-healing-phase1-decision',
-        'auto-healing-root-cause',
-        'auto-healing-patch-generation',
         'auto-healing-replay-verification',
         'auto-healing-html-report-approval',
         'auto-healing-knowledge-promotion',
